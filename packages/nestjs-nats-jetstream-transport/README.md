@@ -23,7 +23,7 @@ npm i @nestjs-plugins/nestjs-nats-jetstream-transport
 
 Requires a maintained Node.js LTS release (Node 22 or later). On older Node versions, stay on an earlier release of this package.
 
-Supports NestJS 8, 9, 10 and 11 (`@nestjs/common` and `@nestjs/microservices` are peer dependencies). NestJS 8 and 11 are tested in CI.
+Supports NestJS 8, 9, 10, 11 and 12 (`@nestjs/common` and `@nestjs/microservices` are peer dependencies). NestJS 8, 11 and 12 are tested in CI (NestJS 12 on Node 24). NestJS 12 is ESM-only. This package stays CommonJS and loads it through Node's `require(esm)`, which needs Node 22.12 or later.
 
 ## 🐳 Running Nats Jetstream server in Docker
 
