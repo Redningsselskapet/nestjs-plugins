@@ -9,8 +9,14 @@ jobs:
       fail-fast: false
       matrix:
         node-version: [22, 24]
-        # The library supports NestJS 8-11; the oldest and newest are tested.
-        nestjs: [8, 11]
+        # The library supports NestJS 8-12. 8 is the oldest, 11 the version
+        # the repo develops against, 12 the newest (ESM-only).
+        nestjs: [8, 11, 12]
+        exclude:
+          # Jest loads the ESM-only NestJS 12 from the CommonJS tests only
+          # on Node 24.9 or later.
+          - node-version: 22
+            nestjs: 12
     env:
       LIB: '@nestjs-plugins/nestjs-nats-jetstream-transport'
     steps:
@@ -28,24 +34,26 @@ jobs:
       - name: Install
         run: npm ci
 
-      # The repo develops against NestJS 11. For the NestJS 8 job, swap the
-      # library's NestJS packages for 8.x without touching the lockfile.
-      # npm 10 (bundled with Node 22) ignores this --no-save install and
-      # keeps 11.x, so the install runs with npm 11 on every Node version.
-      # The check below fails the job if NestJS 8 did not end up installed.
-      - name: Use NestJS 8 for the library
-        if: matrix.nestjs == 8
+      # The repo develops against NestJS 11. For the other jobs, swap the
+      # library's NestJS packages for the matrix version without touching
+      # the lockfile. npm 10 (bundled with Node 22) ignores this --no-save
+      # install and keeps 11.x, so the install runs with npm 11 on every
+      # Node version. The check below fails the job if the matrix version
+      # did not end up installed.
+      - name: Use NestJS ${{ matrix.nestjs }} for the library
+        if: matrix.nestjs != 11
         run: |
-          npx -y npm@11 install --no-save -w "$LIB" @nestjs/common@^8 @nestjs/core@^8 @nestjs/microservices@^8
+          N=${{ matrix.nestjs }}
+          npx -y npm@11 install --no-save -w "$LIB" @nestjs/common@^$N @nestjs/core@^$N @nestjs/microservices@^$N
           cd packages/nestjs-nats-jetstream-transport
-          node -e "const v=require('@nestjs/microservices/package.json').version; console.log('NestJS', v); if (!v.startsWith('8.')) process.exit(1)"
+          node -e "const v=require('@nestjs/microservices/package.json').version; console.log('NestJS', v); if (!v.startsWith('$N.')) process.exit(1)"
 
       # A service container cannot pass the -js flag, so start NATS directly.
       - name: Start NATS JetStream
         run: docker run -d --name nats -p 4222:4222 nats:2.10 -js
 
       # The demo apps depend on the library's dist output, so build it first.
-      # The demos use NestJS 11, so the NestJS 8 job builds the library only.
+      # The demos use NestJS 11, so the other jobs build the library only.
       - name: Build
         run: |
           npx lerna run build --scope "$LIB"
@@ -59,7 +67,11 @@ jobs:
       - name: Lint
         run: npx lerna run lint:check
 
+      # NestJS 12 is ESM-only. Jest loads it from the CommonJS tests only
+      # with Node's VM modules enabled.
       - name: Test
+        env:
+          NODE_OPTIONS: ${{ matrix.nestjs == 12 && '--experimental-vm-modules' || '' }}
         run: |
           if [ "${{ matrix.nestjs }}" = "11" ]; then
             npx lerna run test
@@ -72,3 +84,4 @@ jobs:
         env:
           NATS_URL: nats://localhost:4222
           NATS_CONTAINER: nats
+          NODE_OPTIONS: ${{ matrix.nestjs == 12 && '--experimental-vm-modules' || '' }}
