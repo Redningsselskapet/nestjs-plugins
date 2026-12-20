@@ -211,6 +211,16 @@ export class NatsJetStreamServer
             this.send(response$, (response) => {
               msg.respond(this.codec.encode(response as JSON));
             });
+          }).catch((hookErr) => {
+            // A failing start hook: answer so the caller doesn't wait for its
+            // timeout, and don't leave an unhandled rejection.
+            this.logger.error(hookErr.message, hookErr.stack);
+            msg.respond(
+              this.codec.encode({
+                err: { status: 'error', message: 'Internal server error' },
+                isDisposed: true,
+              } as unknown as JSON),
+            );
           });
         },
       };
@@ -234,11 +244,15 @@ export class NatsJetStreamServer
       return work();
     }
     return new Promise((resolve, reject) => {
-      start.call(this, this.transportId, context, () => {
-        const result = work();
-        result.then(resolve, reject);
-        return result;
-      });
+      // An async hook that rejects before calling `done` must not leave
+      // this promise pending, or the event consumer would stall.
+      Promise.resolve(
+        start.call(this, this.transportId, context, () => {
+          const result = work();
+          result.then(resolve, reject);
+          return result;
+        }),
+      ).catch(reject);
     });
   }
 

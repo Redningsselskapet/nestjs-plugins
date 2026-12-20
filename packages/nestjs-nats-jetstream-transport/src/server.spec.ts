@@ -424,6 +424,19 @@ describe('NatsJetStreamServer', () => {
         expect(handler).not.toHaveBeenCalled();
       });
 
+      it('keeps consuming when an async start hook rejects before done()', async () => {
+        const handler = jest.fn(async () => of(undefined));
+        const { start } = await runEvent(
+          handler,
+          jest.fn(async () => {
+            throw new Error('hook');
+          }),
+          [jsMsg(json.encode({ id: 1 })), jsMsg(json.encode({ id: 2 }))],
+        );
+        expect(start).toHaveBeenCalledTimes(2);
+        expect(handler).not.toHaveBeenCalled();
+      });
+
       it('calls no hook for an undecodable payload', async () => {
         const { start, end, msg } = await runEvent(jest.fn(), undefined, [
           jsMsg(text.encode('not json')),
@@ -478,6 +491,38 @@ describe('NatsJetStreamServer', () => {
           );
           expect(replies[0]).toMatchObject({ err: { message: 'boom' } });
           expect(end).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it.each([
+        [
+          'throws',
+          () => {
+            throw new Error('hook');
+          },
+        ],
+        [
+          'rejects',
+          async () => {
+            throw new Error('hook');
+          },
+        ],
+      ])(
+        'answers with an error when the start hook %s',
+        async (_name, impl) => {
+          const handler = jest.fn(async () => 42);
+          const { replies } = await runRequest(
+            handler,
+            undefined,
+            jest.fn(impl),
+          );
+          expect(handler).not.toHaveBeenCalled();
+          expect(replies).toEqual([
+            {
+              err: { status: 'error', message: 'Internal server error' },
+              isDisposed: true,
+            },
+          ]);
         },
       );
 
