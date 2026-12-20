@@ -1,4 +1,5 @@
 import { CustomTransportStrategy, Server } from '@nestjs/microservices';
+import { BaseRpcContext } from '@nestjs/microservices/ctx-host/base-rpc.context';
 import {
   Codec,
   connect,
@@ -10,13 +11,23 @@ import {
   SubscriptionOptions,
 } from 'nats';
 
-import { connectable, isObservable, Subject } from 'rxjs';
+import { connectable, finalize, isObservable, Subject, throwError } from 'rxjs';
 import { NATS_JETSTREAM_TRANSPORT } from './constants';
 import { EventHandlerErrorOptions } from './interfaces/event-handler-error-options.interface';
 import { NatsJetStreamServerOptions } from './interfaces/nats-jetstream-server-options.interface';
 import { NatsContext, NatsJetStreamContext } from './nats-jetstream.context';
 import { ConnectionStatus } from './utils/connection-status';
 import { serverConsumerOptionsBuilder } from './utils/server-consumer-options-builder';
+
+/** Processing hooks of Nest's `Server`. Nest 8–10 don't have them. */
+type ProcessingHooks = {
+  onProcessingStartHook?: (
+    transportId: symbol,
+    context: BaseRpcContext,
+    done: () => Promise<unknown>,
+  ) => unknown;
+  onProcessingEndHook?: (transportId: symbol, context: BaseRpcContext) => void;
+};
 
 export class NatsJetStreamServer
   extends Server
@@ -109,29 +120,39 @@ export class NatsJetStreamServer
             msg.term();
             continue;
           }
-          try {
-            const context = new NatsJetStreamContext([msg]);
-            const resultOrStream = await eventHandler(data, context);
-            if (isObservable(resultOrStream)) {
-              const connectableSource = connectable(resultOrStream, {
-                connector: () => new Subject(),
-                resetOnDisconnect: false,
-              });
-              // Nest turns handler exceptions into an erroring Observable and
-              // logs them, so this is where a failed handler surfaces.
-              connectableSource.subscribe({
-                error: () => this.onEventHandlerError(msg),
-              });
-              connectableSource.connect();
+          const context = new NatsJetStreamContext([msg, subject]);
+          await this.runInProcessingHook(context, async () => {
+            try {
+              const resultOrStream = await eventHandler(data, context);
+              if (isObservable(resultOrStream)) {
+                const connectableSource = connectable(
+                  resultOrStream.pipe(
+                    finalize(() => this.endProcessing(context)),
+                  ),
+                  {
+                    connector: () => new Subject(),
+                    resetOnDisconnect: false,
+                  },
+                );
+                // Nest turns handler exceptions into an erroring Observable and
+                // logs them, so this is where a failed handler surfaces.
+                connectableSource.subscribe({
+                  error: () => this.onEventHandlerError(msg),
+                });
+                connectableSource.connect();
+              } else {
+                this.endProcessing(context);
+              }
+            } catch (err) {
+              this.endProcessing(context);
+              this.logger.error(err.message, err.stack);
+              if (this.options.eventHandlerError) {
+                this.onEventHandlerError(msg);
+              } else {
+                msg.term();
+              }
             }
-          } catch (err) {
-            this.logger.error(err.message, err.stack);
-            if (this.options.eventHandlerError) {
-              this.onEventHandlerError(msg);
-            } else {
-              msg.term();
-            }
-          }
+          }).catch((err) => this.logger.error(err.message, err.stack));
         }
       })();
       done.then(() => {
@@ -176,12 +197,30 @@ export class NatsJetStreamServer
             );
             return;
           }
-          const context = new NatsContext([msg]);
-          const response$ = this.transformToObservable(
-            messageHandler(payload, context),
-          );
-          this.send(response$, (response) => {
-            msg.respond(this.codec.encode(response as JSON));
+          const context = new NatsContext([msg, subject]);
+          return this.runInProcessingHook(context, async () => {
+            // Await like Nest's own servers: Nest 8's transformToObservable
+            // does not unwrap a Promise of an Observable. A rejection still
+            // becomes the error reply.
+            const response$ = this.transformToObservable(
+              await messageHandler(payload, context).catch((err) =>
+                throwError(() => err),
+              ),
+            ).pipe(finalize(() => this.endProcessing(context)));
+            // Subscribe inside the hook so the handler runs in its async context.
+            this.send(response$, (response) => {
+              msg.respond(this.codec.encode(response as JSON));
+            });
+          }).catch((hookErr) => {
+            // A failing start hook: answer so the caller doesn't wait for its
+            // timeout, and don't leave an unhandled rejection.
+            this.logger.error(hookErr.message, hookErr.stack);
+            msg.respond(
+              this.codec.encode({
+                err: { status: 'error', message: 'Internal server error' },
+                isDisposed: true,
+              } as unknown as JSON),
+            );
           });
         },
       };
@@ -189,6 +228,39 @@ export class NatsJetStreamServer
       this.nc.subscribe(subject, subscriptionOptions);
       this.logger.log(`Subscribed to ${subject} messages`);
     }
+  }
+
+  /**
+   * Runs `work` inside Nest's `onProcessingStartHook`, as Nest's own servers
+   * do, and resolves when `work` does, whatever the hook returns. Calls `work`
+   * directly on Nest versions without the hook.
+   */
+  private runInProcessingHook(
+    context: BaseRpcContext,
+    work: () => Promise<void>,
+  ): Promise<void> {
+    const start = (this as unknown as ProcessingHooks).onProcessingStartHook;
+    if (typeof start !== 'function') {
+      return work();
+    }
+    return new Promise((resolve, reject) => {
+      // An async hook that rejects before calling `done` must not leave
+      // this promise pending, or the event consumer would stall.
+      Promise.resolve(
+        start.call(this, this.transportId, context, () => {
+          const result = work();
+          result.then(resolve, reject);
+          return result;
+        }),
+      ).catch(reject);
+    });
+  }
+
+  private endProcessing(context: BaseRpcContext) {
+    (this as unknown as ProcessingHooks).onProcessingEndHook?.(
+      this.transportId,
+      context,
+    );
   }
 
   /**
