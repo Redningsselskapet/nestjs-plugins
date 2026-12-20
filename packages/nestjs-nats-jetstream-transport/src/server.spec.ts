@@ -1,7 +1,10 @@
 import { Logger } from '@nestjs/common';
-import { connect, JSONCodec, StringCodec } from 'nats';
-import { of, throwError } from 'rxjs';
+import { AsyncLocalStorage } from 'async_hooks';
+import { connect, JSONCodec, Msg, StringCodec } from 'nats';
+import { defer, of, throwError } from 'rxjs';
+import { NATS_JETSTREAM_TRANSPORT } from './constants';
 import { NatsJetStreamServerOptions } from './interfaces/nats-jetstream-server-options.interface';
+import { NatsContext } from './nats-jetstream.context';
 import { NatsJetStreamServer } from './server';
 
 jest.mock('nats', () => ({
@@ -277,6 +280,218 @@ describe('NatsJetStreamServer', () => {
       const { callback, handler } = await subscribeCallback();
       await callback(null, requestMsg(json.encode(null)));
       expect(handler).toHaveBeenCalledWith(null, expect.anything());
+    });
+  });
+
+  describe('processing hooks', () => {
+    const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+    /** Sets the hooks the way Nest 11's setters do; works on any Nest version. */
+    function withHooks(
+      server: NatsJetStreamServer,
+      start = jest.fn((_id, _ctx, done: () => Promise<unknown>) => done()),
+    ) {
+      const end = jest.fn();
+      Object.assign(server, {
+        onProcessingStartHook: start,
+        onProcessingEndHook: end,
+      });
+      return { start, end };
+    }
+
+    async function runEvent(
+      handler: jest.Mock,
+      start?: jest.Mock,
+      messages?: FakeJsMsg[],
+    ) {
+      const msgs = messages ?? [jsMsg(json.encode({ id: 1 }))];
+      const { subscription } = fakeConnection({ messages: msgs });
+      const server = new NatsJetStreamServer(baseOptions);
+      server.addHandler('order.*', handler, true);
+      const hooks = withHooks(server, start);
+      await listen(server);
+      await drained(subscription);
+      return { ...hooks, msg: msgs[0] };
+    }
+
+    async function runRequest(
+      handler: jest.Mock,
+      data = json.encode({ a: 1 }),
+      start?: jest.Mock,
+    ) {
+      const { nc } = fakeConnection({});
+      const server = new NatsJetStreamServer(baseOptions);
+      server.addHandler('sum.*', handler, false);
+      const hooks = withHooks(server, start);
+      await listen(server);
+      const [, { callback }] = nc.subscribe.mock.calls[0];
+      const msg = { subject: 'sum.ints', data, respond: jest.fn() };
+      await callback(null, msg);
+      for (let i = 0; i < 5; i++) await tick();
+      const replies = msg.respond.mock.calls.map(([r]) => json.decode(r));
+      return { ...hooks, replies };
+    }
+
+    describe('event handlers', () => {
+      it('runs the handler inside the start hook with subject and pattern', async () => {
+        const handler = jest.fn<Promise<unknown>, [unknown, unknown]>(
+          async () => of(undefined),
+        );
+        const { start, end } = await runEvent(handler);
+        expect(start).toHaveBeenCalledWith(
+          NATS_JETSTREAM_TRANSPORT,
+          expect.anything(),
+          expect.any(Function),
+        );
+        expect(start.mock.invocationCallOrder[0]).toBeLessThan(
+          handler.mock.invocationCallOrder[0],
+        );
+        const context = start.mock.calls[0][1];
+        expect(context).toBe(handler.mock.calls[0][1]);
+        expect(context.getPattern()).toBe('order.*');
+        expect(context.getSubject()).toBe('order.created');
+        expect(end).toHaveBeenCalledTimes(1);
+        expect(end).toHaveBeenCalledWith(NATS_JETSTREAM_TRANSPORT, context);
+      });
+
+      it('keeps the async context of the hook in deferred work', async () => {
+        const als = new AsyncLocalStorage<string>();
+        let seen: string | undefined;
+        const handler = jest.fn(async () =>
+          defer(() => {
+            seen = als.getStore();
+            return of(undefined);
+          }),
+        );
+        await runEvent(
+          handler,
+          jest.fn((_id, _ctx, done) => als.run('store', done)),
+        );
+        expect(seen).toBe('store');
+      });
+
+      it.each([
+        [
+          'an erroring stream',
+          async () => throwError(() => new Error('x')),
+          [],
+        ],
+        ['a plain result', async () => 'ok', []],
+        [
+          'a raw throw',
+          async () => {
+            throw new Error('raw');
+          },
+          [[]],
+        ],
+      ])('calls the end hook once for %s', async (_name, impl, term) => {
+        const { end, msg } = await runEvent(
+          jest.fn<Promise<unknown>, []>(impl),
+        );
+        expect(end).toHaveBeenCalledTimes(1);
+        expect(msg.term.mock.calls).toEqual(term);
+      });
+
+      it('processes messages one by one when the hook does not return done()', async () => {
+        const order: string[] = [];
+        const handler = jest.fn(async (data: { id: number }) => {
+          order.push(`start ${data.id}`);
+          await tick();
+          order.push(`end ${data.id}`);
+          return of(undefined);
+        });
+        const { end } = await runEvent(
+          handler,
+          jest.fn((_id, _ctx, done) => {
+            done();
+          }),
+          [jsMsg(json.encode({ id: 1 })), jsMsg(json.encode({ id: 2 }))],
+        );
+        expect(order).toEqual(['start 1', 'end 1', 'start 2', 'end 2']);
+        expect(end).toHaveBeenCalledTimes(2);
+      });
+
+      it('keeps consuming when the start hook throws', async () => {
+        const handler = jest.fn(async () => of(undefined));
+        const { start } = await runEvent(
+          handler,
+          jest.fn(() => {
+            throw new Error('hook');
+          }),
+          [jsMsg(json.encode({ id: 1 })), jsMsg(json.encode({ id: 2 }))],
+        );
+        expect(start).toHaveBeenCalledTimes(2);
+        expect(handler).not.toHaveBeenCalled();
+      });
+
+      it('calls no hook for an undecodable payload', async () => {
+        const { start, end, msg } = await runEvent(jest.fn(), undefined, [
+          jsMsg(text.encode('not json')),
+        ]);
+        expect(start).not.toHaveBeenCalled();
+        expect(end).not.toHaveBeenCalled();
+        expect(msg.term).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('message handlers', () => {
+      it('runs the handler inside the start hook and replies', async () => {
+        const handler = jest.fn(async () => 42);
+        const { start, end, replies } = await runRequest(handler);
+        expect(start.mock.invocationCallOrder[0]).toBeLessThan(
+          handler.mock.invocationCallOrder[0],
+        );
+        const context = start.mock.calls[0][1];
+        expect(start.mock.calls[0][0]).toBe(NATS_JETSTREAM_TRANSPORT);
+        expect(context.getPattern()).toBe('sum.*');
+        expect(context.getSubject()).toBe('sum.ints');
+        expect(replies[0]).toMatchObject({ response: 42 });
+        expect(end).toHaveBeenCalledTimes(1);
+      });
+
+      it('falls back to the subject as pattern when none is given', () => {
+        const context = new NatsContext([{ subject: 'sum.ints' } as Msg]);
+        expect(context.getPattern()).toBe('sum.ints');
+      });
+
+      it('keeps the async context of the hook in deferred work', async () => {
+        const als = new AsyncLocalStorage<string>();
+        const { replies } = await runRequest(
+          jest.fn(async () => defer(() => of(als.getStore()))),
+          undefined,
+          jest.fn((_id, _ctx, done) => als.run('store', done)),
+        );
+        expect(replies[0]).toMatchObject({ response: 'store' });
+      });
+
+      it.each([
+        [
+          'an erroring stream',
+          async () => throwError(() => ({ message: 'boom' })),
+        ],
+        ['a rejected handler', () => Promise.reject({ message: 'boom' })],
+      ])(
+        'answers with an error and calls the end hook once for %s',
+        async (_name, impl) => {
+          const { end, replies } = await runRequest(
+            jest.fn<Promise<unknown>, []>(impl),
+          );
+          expect(replies[0]).toMatchObject({ err: { message: 'boom' } });
+          expect(end).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it('calls no hook for an undecodable request', async () => {
+        const handler = jest.fn();
+        const { start, end, replies } = await runRequest(
+          handler,
+          text.encode('not json'),
+        );
+        expect(handler).not.toHaveBeenCalled();
+        expect(start).not.toHaveBeenCalled();
+        expect(end).not.toHaveBeenCalled();
+        expect(replies[0]).toMatchObject({ isDisposed: true });
+      });
     });
   });
 

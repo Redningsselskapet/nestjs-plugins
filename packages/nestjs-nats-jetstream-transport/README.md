@@ -153,6 +153,18 @@ const nc = server.unwrap<NatsConnection>();
 
 What happens when the connection fails at startup is unchanged: `listen()` still does not call back or reject when NATS cannot be reached.
 
+### Instrumentation / processing hooks
+
+Like NestJS's built-in transports, the server runs every `@MessagePattern` and `@EventPattern` handler inside `onProcessingStartHook` and calls `onProcessingEndHook` once that message has been processed. Tracing tools such as `@nestjs/observe` use these hooks, and so can your own `AsyncLocalStorage` code. The hooks exist from NestJS 11. On older versions, handlers are called directly as before.
+
+`NatsContext` and `NatsJetStreamContext` expose `getSubject()` (the subject the message arrived on) and `getPattern()` (the pattern of the handler).
+
+```typescript
+const als = new AsyncLocalStorage<Map<string, unknown>>();
+const server = new NatsJetStreamServer(options);
+server.setOnProcessingStartHook((transportId, context, done) => als.run(new Map(), done));
+```
+
 ### NatsConnectionOptions
 
 - **servers**: string | string[] (default: 'localhost:4222') - String or Array of hostport for servers.
